@@ -213,24 +213,36 @@ class Program
             
             using var results = session.Run(inputs);
             float[] logits = results.First().AsEnumerable<float>().ToArray();
+            
+            // ----- Interpret Results -----
             var maxLogit = logits.Max();
             
-            List<(string, float)> labelAndConfidence = [.. logits.Select( (val, idx) => ( Label: IdLookup[idx], Confidence: (float) Math.Exp(val - maxLogit) ))];
+            // get confidence weights:
+            List<(string, float)> labelAndConfidence = 
+                [.. logits.Select( (val, idx) 
+                    => ( Label: IdLookup[idx], Confidence: (float) Math.Exp(val - maxLogit) ))];
             
+            // get percent confidence
             var sum = labelAndConfidence.Select(x => x.Item2).Sum();
             labelAndConfidence = [..  labelAndConfidence.Select( x => (x.Item1, x.Item2/sum) ) ];
             
-            labelAndConfidence = [.. labelAndConfidence.OrderByDescending( x => x)];
+            // sort results
+            labelAndConfidence = [.. labelAndConfidence.OrderByDescending( x => x.Item2)];
             labelAndConfidence = [.. labelAndConfidence.Take(3)];
             
-            Console.Write("\nFrame: ");
-            foreach (var item in labelAndConfidence)
+            // print results
+            if (labelAndConfidence.First().Item2 >= .30)
             {
-                Console.Write($"{item} ");
+                Console.Write("\nFrame: ");
+                foreach (var item in labelAndConfidence)
+                {
+                    var percent = (float)Math.Round(item.Item2 * 100, 1);
+                    Console.Write($"{item.Item1} {(percent < 1f ? "<1" : percent)}% ");
+                }
             }
-            
+
             // ----- Display Frames -----
-            Cv2.ImShow("Current Frame Viewport", currentFrame);
+            Cv2.ImShow("Current Frame Viewport", clonedFrame);
             
             // ----- Terminal Options -----
             int waitKey = Cv2.WaitKey(50);
