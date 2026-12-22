@@ -213,8 +213,23 @@ class Program
             
             using var results = session.Run(inputs);
             float[] logits = results.First().AsEnumerable<float>().ToArray();
+            var maxLogit = logits.Max();
             
-            // ----- Show Frames -----
+            List<(string, float)> labelAndConfidence = [.. logits.Select( (val, idx) => ( Label: IdLookup[idx], Confidence: (float) Math.Exp(val - maxLogit) ))];
+            
+            var sum = labelAndConfidence.Select(x => x.Item2).Sum();
+            labelAndConfidence = [..  labelAndConfidence.Select( x => (x.Item1, x.Item2/sum) ) ];
+            
+            labelAndConfidence = [.. labelAndConfidence.OrderByDescending( x => x)];
+            labelAndConfidence = [.. labelAndConfidence.Take(3)];
+            
+            Console.Write("\nFrame: ");
+            foreach (var item in labelAndConfidence)
+            {
+                Console.Write($"{item} ");
+            }
+            
+            // ----- Display Frames -----
             Cv2.ImShow("Current Frame Viewport", currentFrame);
             
             // ----- Terminal Options -----
