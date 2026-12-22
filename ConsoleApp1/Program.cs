@@ -1,4 +1,5 @@
-﻿using System.Text.Json;
+﻿using System.Numerics;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using OpenCvSharp;
 using YoloDotNet;
@@ -8,14 +9,19 @@ using YoloDotNet.Models;
 using SkiaSharp;
 using YoloDotNet.ExecutionProvider.CoreML;
 using Microsoft.ML.OnnxRuntime;
+using Microsoft.ML.OnnxRuntime.Tensors;
 
 
 class Program
 {
-    private static readonly string JsonPath = Path.Combine(AppContext.BaseDirectory, "Data", "bird-classifier", "huggingface", "config.json");
-    private static readonly string ModelPath = Path.Combine(AppContext.BaseDirectory, "Data", "bird-classifier", "huggingface", "onnx", "model.onnx");
-
+    private static readonly string JsonPath = Path.Combine(AppContext.BaseDirectory, "Data", "bird-classifier", "config.json");
+    private static readonly string PreprocessorPath = Path.Combine(AppContext.BaseDirectory, "Data", "bird-classifier", "preprocessor_config.json");
+    private static readonly string ModelPath = Path.Combine(AppContext.BaseDirectory, "Data", "bird-classifier", "onnx", "model.onnx");
+    
+    
     private static Dictionary<int, string> IdLookup;
+    private static float[] MeanRgb; //rgb mean values from JSON
+    private static float[] StdDev; //standard deviantion from JSON
     
     /**
      * <summary>
@@ -53,9 +59,36 @@ class Program
         return result;
     }
 
+    /**
+     * populates MeanRgb and StdDev with values from JSON at param=path
+     * <param name="path">path to find JSON file at</param>
+     */
+    public static void PopulateColorPresets(string path)
+    {
+        // ----- Instantiate ObjectEnumerator From JSON ----- 
+        using var document = JsonDocument.Parse(File.ReadAllText(path));
+        
+        var colorMeanEnumerator = document.RootElement.GetProperty("image_mean").EnumerateArray();
+        var colorStdEnumerator = document.RootElement.GetProperty("image_std").EnumerateArray();
+
+        MeanRgb =
+        [
+            .. document.RootElement.GetProperty("image_mean")
+                .EnumerateArray()
+                .Select(x => x.GetSingle())
+        ];
+        StdDev =
+        [
+            .. document.RootElement.GetProperty("image_std")
+                .EnumerateArray()
+                .Select(x => x.GetSingle())
+        ];
+    }
+        
     public static void Main(string[] args)
     {
         IdLookup = LoadLabels(JsonPath);
+        PopulateColorPresets(PreprocessorPath);
 
         // ----- Instantiate OnnxRuntime Session -----
         using var sessionOptions = new SessionOptions();
@@ -63,27 +96,17 @@ class Program
 
         using var session = new InferenceSession(ModelPath, sessionOptions);
 
-        // ----- Output Session Metadata -----
-        foreach (var input in session.InputMetadata)
-        {
-            Console.WriteLine(
-                $"Input: {input.Key} | Type: {input.Value.ElementType} | Shape: [{string.Join(", ", input.Value.Dimensions)}]");
-        }
-        foreach (var output in session.OutputMetadata)
-        {
-            Console.WriteLine($"Output: {output.Key} | Type: {output.Value.ElementType} | Shape: [{string.Join(", ", output.Value.Dimensions)}]");
-        }
-
-        // ----- Request Video File Path -----
-        string providedPath = "";
-        bool validFile = false;
+        // ----- Terminal Input: Request Video File Path -----
+        var providedPath = "";
+        var validFile = false;
+        
         while (!validFile)
         {
             Console.Write("Input a video's file path:");
             providedPath = Console.ReadLine()?.Trim() ?? "";
             if (!File.Exists(providedPath) && ( providedPath.EndsWith(".mov") || providedPath.EndsWith(".mp4")))
             {
-                Console.WriteLine("Could not find video at path\n");
+                Console.WriteLine("Could not find video at path.\n");
             }
             else
             {
@@ -92,11 +115,10 @@ class Program
             }
         }
         
-        bool running = true;
-        int threshold = -1;
         
-        // ----- Thread Terminal -----
-        Task terminal = Task.Run(() =>
+        // ----- Open A Terminal Thread -----
+        bool running = true;
+        var terminal = Task.Run(() =>
         {
             bool inputToTerminal = true;
             while (inputToTerminal)
@@ -119,10 +141,6 @@ class Program
                         case ("exit"):
                             inputToTerminal = false;
                             break;
-                        case ("threshold"): 
-                            threshold = int.Parse(arg[1]); 
-                            Console.WriteLine("THRESHOLD UPDATED: " + threshold);
-                            break;
                         case ("help"):
                             void PrintHelpLine(string commandName, string explaination)
                             {
@@ -143,92 +161,73 @@ class Program
         });
         
         
+        // ----- Instantiate Video Pipeline Fields -----
+        var capture = new VideoCapture(providedPath);
+        var currentFrame = new Mat();
         
-        
-        // ----- IDK -----
-        Yolo yolo = null;
-        try
-        {
-            yolo = new Yolo(new YoloOptions
-            {
-                ExecutionProvider = new CoreMLExecutionProvider(Path.Combine(AppContext.BaseDirectory, "Data", "onnx", "yolov8n-cls.onnx")),
-            });
-        }
-        catch (Exception e)
-        {
-            Console.WriteLine("Error: " + e.Message);
-            return;
-        }
-        if (yolo == null) return;
-        
-        VideoCapture capture = new VideoCapture(providedPath);
-        Console.WriteLine("Opened: " + capture.IsOpened());
-        Mat currentFrame = new Mat();
-        //Cv2.NamedWindow("mat frame", WindowFlags.KeepRatio);
-        Cv2.NamedWindow("current frame", WindowFlags.KeepRatio);
-        Console.WriteLine("Is open" + capture.IsOpened());
         capture.Read(currentFrame);
+        Cv2.NamedWindow("Current Frame Viewport", WindowFlags.KeepRatio);
+        
+        Console.WriteLine("Opened: " + capture.IsOpened());
+        
+        // ----- Video Pipeline -----
         while (capture.IsOpened())
         {
-            
             if (!running)
             {
                 Thread.Sleep(50);
                 continue;
             }
             if (!capture.Read(currentFrame) || currentFrame.Empty()) break;
-            // ----- IMAGE ENCODING -----
             
-            //using var mat = currentFrame.Clone();
-            using var currentFrameAnnotated = currentFrame.Clone();
+            // ----- Image Encoding -----
+            using var clonedFrame = currentFrame.Clone();
             
-            //Cv2.GaussianBlur(mat, mat, new Size(5, 5), 1);
-            //Cv2.CvtColor(mat, mat, ColorConversionCodes.BGR2GRAY);
-            //Cv2.Threshold(mat, mat, threshold, 255, ThresholdTypes.Binary);
-            //Cv2.FindContours(mat, out Point[][] contours, out HierarchyIndex[] hierarchy, RetrievalModes.External,
-            //    ContourApproximationModes.ApproxSimple);
-            //Cv2.DrawContours(currentFrame, contours, -1, new Scalar(0, 255, 0), 2);
-            // ----- YOLO PIPELINE -----
+            Cv2.Resize(clonedFrame, clonedFrame, new Size(260,260), interpolation: InterpolationFlags.Area);
+            Cv2.CvtColor(clonedFrame, clonedFrame, ColorConversionCodes.BGR2RGB);
+
+            // ----- Flip Pixel Color Order-----
+            var tensor = new DenseTensor<float>([1, 3, 260, 260]);
             
-            var encodedData = currentFrame.ToBytes(".jpg");
-            using var skImagae = SKImage.FromEncodedData(encodedData);
-            var results = yolo.RunClassification(skImagae);
-            // ----- DISPLAY RESULTS -----
-            
-            //temp ai code:
-            int yOffset = 40;
-            foreach (var result in results.Take(3)) // Display the top 3 predictions
+            for (int y = 0; y < clonedFrame.Height; y++)
             {
-                string text = $"{result.Label}: {result.Confidence:P1}";
-                Cv2.PutText(
-                    currentFrameAnnotated, 
-                    text, 
-                    new Point(20, yOffset), 
-                    HersheyFonts.HersheySimplex, 
-                    0.8, 
-                    new Scalar(0, 255, 0), 
-                    2 );
-                yOffset += 30;
+                for (int x = 0; x < clonedFrame.Width; x++)
+                {
+                    Vec3b pixel = clonedFrame.At<Vec3b>(y, x);
+
+                    float r = (pixel.Item0 / 255.0f - MeanRgb[0]) / StdDev[0];
+                    float g = (pixel.Item1 / 255.0f - MeanRgb[1]) / StdDev[1];
+                    float b = (pixel.Item2 / 255.0f - MeanRgb[2]) / StdDev[2];
+
+                    tensor[0, 0, y, x] = r;
+                    tensor[0, 1, y, x] = g;
+                    tensor[0, 2, y, x] = b;
+                }
             }
             
-            //Cv2.ImShow("mat frame", mat);
-            Cv2.ImShow("current frame", currentFrameAnnotated);
+            // ----- Run Inference -----
+            var inputs = new List<NamedOnnxValue>
+            {
+                NamedOnnxValue.CreateFromTensor("pixel_values", tensor)
+            };
             
-            // ----- OPTIONS -----
+            using var results = session.Run(inputs);
+            float[] logits = results.First().AsEnumerable<float>().ToArray();
+            
+            // ----- Show Frames -----
+            Cv2.ImShow("Current Frame Viewport", currentFrame);
+            
+            // ----- Terminal Options -----
             int waitKey = Cv2.WaitKey(50);
             if (!running)
             {
                 if (waitKey == 27) break;
-                continue;
             }
         }
+        
+        // ----- Dispose Resources -----
         Cv2.DestroyAllWindows();
         capture.Dispose();
-        yolo.Dispose();
-        
-        // ----- TERMINAL -----
-
-        //LinkedListNode<string>? terminalCommand = null;
-        
+        currentFrame.Dispose();
     }
 }
