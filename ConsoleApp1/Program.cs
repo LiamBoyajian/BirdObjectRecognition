@@ -103,22 +103,30 @@ class Program
         // ----- Terminal Input: Request Video File Path -----
         var providedPath = "";
         var validFile = false;
+        var isPhoto = true;
         
         while (!validFile)
         {
             Console.Write("Input a video's file path:");
             providedPath = Console.ReadLine()?.Trim() ?? "";
-            if (!File.Exists(providedPath) && ( providedPath.EndsWith(".mov") || providedPath.EndsWith(".mp4")))
+            if (!File.Exists(providedPath))
             {
-                Console.WriteLine("Could not find video at path.\n");
+                Console.WriteLine("Could not find file at path.\n");
             }
             else
             {
-                Console.WriteLine("Valid path input.\n---------------------- \n");
+                if (providedPath.EndsWith(".mov") || providedPath.EndsWith(".mp4"))
+                { //video
+                }else if (providedPath.EndsWith(".png") || providedPath.EndsWith(".jpg"))
+                { //photo
+                    isPhoto = true;
+                }
                 validFile = true;
             }
+            
+            
         }
-        
+        Console.WriteLine("Valid path input.\n---------------------- \n");
         
         // ----- Open A Terminal Thread -----
         bool running = true;
@@ -166,10 +174,18 @@ class Program
         
         
         // ----- Instantiate Video Pipeline Fields -----
-        using var capture = new VideoCapture(providedPath);
-        using var currentFrame = new Mat();
         
-        capture.Read(currentFrame);
+        using var capture = isPhoto ? null : new VideoCapture(providedPath);
+        
+        using var currentFrame = isPhoto ? Cv2.ImRead(providedPath, ImreadModes.Color) : new Mat();
+
+        if (isPhoto && currentFrame.Empty())
+        {
+            Console.WriteLine("Failed to load image.");
+            return;
+        }
+        
+        capture?.Read(currentFrame);
         Cv2.NamedWindow("Current Frame Viewport", WindowFlags.KeepRatio);
         
         using var yolo = new Yolo(new YoloOptions
@@ -177,17 +193,17 @@ class Program
             ExecutionProvider = new CoreMLExecutionProvider(model: YoloModelPath, adaptive: true)
         });
         
-        Console.WriteLine("Opened: " + capture.IsOpened());
+        Console.WriteLine("Opened: " + capture?.IsOpened());
         
         // ----- Video Pipeline -----
-        while (capture.IsOpened())
+        while (capture?.IsOpened() ?? false || isPhoto)
         {
             if (!running)
             {
                 Thread.Sleep(50);
                 continue;
             }
-            if (!capture.Read(currentFrame) || currentFrame.Empty()) break;
+            if ((!(capture?.Read(currentFrame) ?? false) && !isPhoto) || currentFrame.Empty()) break;
                 
             using var displayFrame = currentFrame.Clone();
             // ----- Identify Shape -----
