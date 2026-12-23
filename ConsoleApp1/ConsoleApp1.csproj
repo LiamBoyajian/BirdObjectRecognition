@@ -23,6 +23,7 @@
     </ItemGroup>
 
     <ItemGroup>
+      <Folder Include="Data\processed-videos\" />
       <Folder Include="Data\videos\" />
     </ItemGroup>
 </Project>

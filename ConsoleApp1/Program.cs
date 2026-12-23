@@ -1,6 +1,7 @@
 ﻿using System.Numerics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using ConsoleApp1;
 using OpenCvSharp;
 using YoloDotNet;
 using YoloDotNet.Enums;
@@ -11,7 +12,6 @@ using YoloDotNet.ExecutionProvider.CoreML;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 
-
 class Program
 {
     // ----- File Paths -----
@@ -19,6 +19,7 @@ class Program
     private static readonly string PreprocessorPath = Path.Combine(AppContext.BaseDirectory, "Data", "bird-classifier", "preprocessor_config.json");
     private static readonly string ModelPath = Path.Combine(AppContext.BaseDirectory, "Data", "bird-classifier", "onnx", "model.onnx");
     private static readonly string YoloModelPath = Path.Combine(AppContext.BaseDirectory, "Data", "onnx", "yolo11n.onnx");
+    private static readonly string ProcessedVideosPath = Path.Combine(AppContext.BaseDirectory, "Data", "processed-videos");
     
     // ----- Onnx Training Conditions -----
     private static Dictionary<int, string> IdLookup;
@@ -176,15 +177,6 @@ class Program
                 {
                     switch (arg[0])
                     {
-                        case "pause":
-                            running = false;
-                            break;
-                        case "play":
-                            running = true;
-                            break;
-                        case ("exit"):
-                            inputToTerminal = false;
-                            break;
                         case ("help"):
                             void PrintHelpLine(string commandName, string explaination)
                             {
@@ -194,7 +186,16 @@ class Program
                             PrintHelpLine("play", "Resume video stream");
                             PrintHelpLine("pause", "Pause video stream");
                             PrintHelpLine("exit", "Exit program");
-                            PrintHelpLine("skipping", "Enable automatic frame skipping. Use \"Skipping (optional -fs <int frames to skip>) <bool>");
+                            PrintHelpLine("skipping", "Enable automatic frame skipping. Use \"Skipping (optional -fs <int frames to skip>) <bool>\"");
+                            break;
+                        case "pause":
+                            running = false;
+                            break;
+                        case "play":
+                            running = true;
+                            break;
+                        case ("exit"):
+                            inputToTerminal = false;
                             break;
                         case ("skipping"):
                             var flagSkipCount = 0;
@@ -212,7 +213,7 @@ class Program
                             }
                             if (arg[1 + flagSkipCount] == "1" || arg[1 + flagSkipCount] == "true") enableFrameSkipping = true;
                             else if (arg[1 + flagSkipCount] == "0" || arg[1] == "false") enableFrameSkipping = false;
-                            Console.WriteLine("Skipping=" + enableFrameSkipping);
+                            Console.WriteLine($"Skipping={enableFrameSkipping} Frame Jump={emptyFrameSkip}");
                             break;
                         default:
                             break;
@@ -245,6 +246,7 @@ class Program
 
         using var clahe = Cv2.CreateCLAHE(clipLimit: CLAHE_CLIP_LIMIT, tileGridSize: new Size(8, 8));
         
+        var shapeToBird = new List<Bird>();
         
         // ----- Video Pipeline -----
         Console.WriteLine("Opened: " + capture?.IsOpened());
@@ -284,14 +286,14 @@ class Program
                 var box = bird.BoundingBox;
 
                 var side = (int)(Math.Max(box.Width, box.Height) * SHAPE_BOX_PADDING);
-                int centerX = box.Left + box.Width / 2;
-                int centerY = box.Top + box.Height / 2;
+                var centerX = box.Left + box.Width / 2;
+                var centerY = box.Top + box.Height / 2;
 
                 //clamp square bounds within frame
-                int xBox = Math.Clamp(centerX - side / 2, 0, currentFrame.Width - 1);
-                int yBox = Math.Clamp(centerY - side / 2, 0, currentFrame.Height - 1);
-                int wBox = Math.Min(side, currentFrame.Width - xBox);
-                int hBox = Math.Min(side, currentFrame.Height - yBox);
+                var xBox = Math.Clamp(centerX - side / 2, 0, currentFrame.Width - 1);
+                var yBox = Math.Clamp(centerY - side / 2, 0, currentFrame.Height - 1);
+                var wBox = Math.Min(side, currentFrame.Width - xBox);
+                var hBox = Math.Min(side, currentFrame.Height - yBox);
                 
                 var cropRect = new Rect(xBox, yBox, wBox, hBox);
                 
