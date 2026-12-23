@@ -14,18 +14,48 @@ using Microsoft.ML.OnnxRuntime.Tensors;
 
 class Program
 {
+    // ----- File Paths -----
     private static readonly string JsonPath = Path.Combine(AppContext.BaseDirectory, "Data", "bird-classifier", "config.json");
     private static readonly string PreprocessorPath = Path.Combine(AppContext.BaseDirectory, "Data", "bird-classifier", "preprocessor_config.json");
     private static readonly string ModelPath = Path.Combine(AppContext.BaseDirectory, "Data", "bird-classifier", "onnx", "model.onnx");
     private static readonly string YoloModelPath = Path.Combine(AppContext.BaseDirectory, "Data", "onnx", "yolo11n.onnx");
     
+    // ----- Onnx Training Conditions -----
     private static Dictionary<int, string> IdLookup;
     private static float[] MeanRgb; //rgb mean values from JSON
     private static float[] StdDev; //standard deviantion from JSON
     
-    private static readonly float BIRD_CONFIDENCE_THRESHOLD = .25f; //min confidence to identify object
-    private static readonly float BIRD_IOU_THRESHOLD = .45f; //threshold to combine intersecting identifiers
-    private static readonly float SHAPE_BOX_PADDING = 1.15f;
+    // ----- Settings -----
+    const float BIRD_CONFIDENCE_THRESHOLD = .25f; //min confidence to identify object
+    const float BIRD_IOU_THRESHOLD = .45f; //threshold to combine intersecting identifiers
+    const float SHAPE_BOX_PADDING = 1.15f;
+    const float CLAHE_CLIP_LIMIT = 4.0f;
+    const float SPECIES_CONFIDENCE_THRESHOLD = .95f;
+    
+    
+    // ----- Local Birds -----
+    private static readonly HashSet<string> WisconsinBirds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "BLACK-CAPPED CHICKADEE",
+        "NORTHERN CARDINAL",
+        "BLUE JAY",
+        "AMERICAN GOLDFINCH",
+        "DOWNY WOODPECKER",
+        "RED-BELLIED WOODPECKER",
+        "HOUSE FINCH",
+        "HOUSE SPARROW",
+        "MOURNING DOVE",
+        "DARK-EYED JUNCO",
+        "AMERICAN ROBIN",
+        "EUROPEAN STARLING",
+        "COMMON GRACKLE",
+        "RED-WINGED BLACKBIRD",
+        "CROW",
+        "GRAY CATBIRD",
+        "CHIPPING SPARROW",
+        "CEDAR WAXWING",
+        "BALTIMORE ORIOLE"
+    };
     
     /**
      * <summary>
@@ -35,7 +65,7 @@ class Program
      * <returns>A dictionary mapping int ids to label strings</returns>
      * <exception cref=""></exception>
      */
-    public static Dictionary<int, string> LoadLabels(string path) 
+    private static Dictionary<int, string> LoadLabels(string path) 
     {
         var result = new Dictionary<int, string>();
         
@@ -67,7 +97,7 @@ class Program
      * populates MeanRgb and StdDev with values from JSON at param=path
      * <param name="path">path to find JSON file at</param>
      */
-    public static void PopulateColorPresets(string path)
+    private static void PopulateColorPresets(string path)
     {
         // ----- Instantiate ObjectEnumerator From JSON ----- 
         using var document = JsonDocument.Parse(File.ReadAllText(path));
@@ -103,7 +133,9 @@ class Program
         // ----- Terminal Input: Request Video File Path -----
         var providedPath = "";
         var validFile = false;
-        var isPhoto = true;
+        var isPhoto = false;
+        var enableFrameSkipping = false;
+        var emptyFrameSkip = 10;
         
         while (!validFile)
         {
@@ -162,7 +194,25 @@ class Program
                             PrintHelpLine("play", "Resume video stream");
                             PrintHelpLine("pause", "Pause video stream");
                             PrintHelpLine("exit", "Exit program");
-                            PrintHelpLine("threshold", "Change threshold value for threshold function");
+                            PrintHelpLine("skipping", "Enable automatic frame skipping. Use \"Skipping (optional -fs <int frames to skip>) <bool>");
+                            break;
+                        case ("skipping"):
+                            var flagSkipCount = 0;
+                            if (arg[1] == "-fs")
+                            {
+                                flagSkipCount += 2;
+                                try
+                                {
+                                    emptyFrameSkip = int.Parse(arg[2]);
+                                }
+                                catch (Exception e)
+                                {
+                                    Console.WriteLine("Invalid command format");
+                                }
+                            }
+                            if (arg[1 + flagSkipCount] == "1" || arg[1 + flagSkipCount] == "true") enableFrameSkipping = true;
+                            else if (arg[1 + flagSkipCount] == "0" || arg[1] == "false") enableFrameSkipping = false;
+                            Console.WriteLine("Skipping=" + enableFrameSkipping);
                             break;
                         default:
                             break;
@@ -192,10 +242,12 @@ class Program
         {
             ExecutionProvider = new CoreMLExecutionProvider(model: YoloModelPath, adaptive: true)
         });
+
+        using var clahe = Cv2.CreateCLAHE(clipLimit: CLAHE_CLIP_LIMIT, tileGridSize: new Size(8, 8));
         
-        Console.WriteLine("Opened: " + capture?.IsOpened());
         
         // ----- Video Pipeline -----
+        Console.WriteLine("Opened: " + capture?.IsOpened());
         while (capture?.IsOpened() ?? false || isPhoto)
         {
             if (!running)
@@ -216,8 +268,16 @@ class Program
             //create list of bird shapes
             var detections = yolo.RunObjectDetection(skImage, confidence: BIRD_CONFIDENCE_THRESHOLD, BIRD_IOU_THRESHOLD);
             var birds = detections.Where(x => x.Label.Name == "bird").ToList();
+
+            if (enableFrameSkipping && birds.Count == 0)
+            {
+                for (var i = 0; i < emptyFrameSkip; i++)
+                {
+                    if (!capture?.Grab() ?? false) break;
+                }
+            }
             
-            // ----- Identify Cropped Shapes -----
+            // ----- Identify Bird Shapes -----
             foreach (var bird in birds)
             {
                 // ----- Create Boxes Around Shapes -----
@@ -237,10 +297,30 @@ class Program
                 
                 // ----- Modify Image -----
                 using var clonedFrame = new Mat(currentFrame, cropRect).Clone();
-
                 Cv2.Resize(clonedFrame, clonedFrame, new Size(260, 260), interpolation: InterpolationFlags.Area);
+                
+                // -- enhance contrast -----
+                using var labMat = new Mat();
+                Cv2.CvtColor(clonedFrame, labMat, ColorConversionCodes.BGR2Lab);
+                
+                Mat[] labChannels = Cv2.Split(labMat);
+                try
+                {
+                    clahe.Apply(labChannels[0], labChannels[0]);
+                    Cv2.Merge(labChannels, labMat);
+                }
+                finally
+                {
+                    foreach (var ch in labChannels) 
+                        ch.Dispose();
+                }
+                Cv2.CvtColor(labMat, clonedFrame, ColorConversionCodes.Lab2BGR); //apply contrast changes
+                Cv2.ImShow("clonedFrame", clonedFrame);
+                
+                // -- convert cloned frame color order --
                 Cv2.CvtColor(clonedFrame, clonedFrame, ColorConversionCodes.BGR2RGB);
 
+                
                 // ----- Flip Pixel Color Order-----
                 var tensor = new DenseTensor<float>([1, 3, 260, 260]);
 
@@ -273,43 +353,43 @@ class Program
                 var maxLogit = logits.Max();
 
                 // get confidence weights:
-                List<(string, float)> labelAndConfidence =
+                List<(string, float)> birdAndConfidence =
                 [
                     .. logits.Select((val, idx)
                         => (Label: IdLookup[idx], Confidence: (float)Math.Exp(val - maxLogit)))
                 ];
 
                 // get percent confidence
-                var sum = labelAndConfidence.Select(x => x.Item2).Sum();
-                labelAndConfidence = [.. labelAndConfidence.Select(x => (x.Item1, x.Item2 / sum))];
+                var sum = birdAndConfidence.Select(x => x.Item2).Sum();
+                birdAndConfidence = [.. birdAndConfidence.Select(x => (x.Item1, x.Item2 / sum))];
 
                 // sort results
-                labelAndConfidence = [.. labelAndConfidence.OrderByDescending(x => x.Item2)];
-                labelAndConfidence = [.. labelAndConfidence.Take(3)];
+                birdAndConfidence = [.. birdAndConfidence.OrderByDescending(x => x.Item2)];
+                birdAndConfidence = [.. birdAndConfidence.Take(3)];
 
                 // print results
-                if (labelAndConfidence.First().Item2 >= .30)
+                if (birdAndConfidence.First().Item2 >= SPECIES_CONFIDENCE_THRESHOLD)
                 {
                     Console.Write("\nFrame: ");
-                    foreach (var item in labelAndConfidence)
+                    foreach (var item in birdAndConfidence)
                     {
                         Console.Write($"{item.Item1} {(item.Item2  < .01f ? "<1%" : $"{item.Item2:P1}")} ");
                     }
                 }
                 
                 // ----- Markup Frame -----
-                var top = labelAndConfidence[0];
+                var top = birdAndConfidence[0];
                 string text = $"{top.Item1} {top.Item2:P1}";
                 
                 var drawRect = new Rect(box.Left, box.Top, box.Width, box.Height);
-                Cv2.Rectangle(displayFrame, drawRect, Scalar.LimeGreen, 2);
+                Cv2.Rectangle(displayFrame, drawRect, ScalarColorFromPercent(top.Item2), 2);
                 Cv2.PutText(
                     displayFrame,
                     text,
                     new Point(drawRect.X, Math.Max(drawRect.Y - 10, 20)),
                     HersheyFonts.HersheySimplex,
                     .7,
-                    Scalar.LimeGreen, 
+                    Scalar.White, 
                     2
                 );
                 
@@ -319,7 +399,7 @@ class Program
             Cv2.ImShow("Current Frame Viewport", displayFrame);
             
             // ----- Terminal Options -----
-            var waitKey = Cv2.WaitKey(50);
+            var waitKey = Cv2.WaitKey(1);
             if (!running)
             {
                 if (waitKey == 27) break;
@@ -328,5 +408,22 @@ class Program
         
         // ----- Dispose Resources -----
         Cv2.DestroyAllWindows();
+    }
+
+    /**
+     * Returns a scalar color based on the input percent. Returns black if less than 0, and white if greater than 1.
+     * <param name="p">given percent 0&lt;=p&lt;=1</param>
+     */
+    private static Scalar ScalarColorFromPercent(float p)
+    {
+        if (p > 1f) return Scalar.White;
+        if (p < 0f) return Scalar.Black;
+        var intersect = SPECIES_CONFIDENCE_THRESHOLD;
+        
+        var r = (p + intersect) / p - 2*(intersect);
+        var g = (p - intersect) / p + intersect;
+        
+        var result = new Scalar(0f, 255f * g, 255f * r, 0f);
+        return result;
     }
 }
