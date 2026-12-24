@@ -32,7 +32,9 @@ class Program
     const float SHAPE_BOX_PADDING = 1.15f;
     const float CLAHE_CLIP_LIMIT = 4.0f;
     const float SPECIES_CONFIDENCE_THRESHOLD = .95f;
-    
+    private const float IOU_MATCH_THRESHOLD = .3f; //min overlapping bird shape area to bridge bird object
+    const float MAX_CENTER_DISTANCE = 150f; //max distance between bird shapes to bridge bird object
+    const int MAX_MISSED_FRAMES = 15;
     
     // ----- Local Birds -----
     private static readonly HashSet<string> WisconsinBirds = new(StringComparer.OrdinalIgnoreCase)
@@ -135,8 +137,18 @@ class Program
         var providedPath = "";
         var validFile = false;
         var isPhoto = false;
-        var enableFrameSkipping = false;
         var emptyFrameSkip = 10;
+        var pauseOnBirdLoss = false;
+        var pauseOnBirdGain = false;
+        var takeStep = 0;
+        var skipFrame = 0;
+        
+        var validTfInputs = new Func<string, bool>((s) =>
+        {
+            if (s == "1" || s.ToLower() == "true" || s.ToLower() == "yes" || s.ToLower() == "y") return true;
+            return false;
+        });
+        
         
         while (!validFile)
         {
@@ -161,8 +173,34 @@ class Program
         }
         Console.WriteLine("Valid path input.\n---------------------- \n");
         
+        // ----- Instantiate Video Pipeline Fields -----
+        
+        using var capture = isPhoto ? null : new VideoCapture(providedPath);
+        
+        using var currentFrame = isPhoto ? Cv2.ImRead(providedPath, ImreadModes.Color) : new Mat();
+
+        if (isPhoto && currentFrame.Empty())
+        {
+            Console.WriteLine("Failed to load image.");
+            return;
+        }
+        
+        capture?.Read(currentFrame);
+        Cv2.NamedWindow("Current Frame Viewport", WindowFlags.KeepRatio);
+        
+        using var yolo = new Yolo(new YoloOptions
+        {
+            ExecutionProvider = new CoreMLExecutionProvider(model: YoloModelPath, adaptive: true)
+        });
+
+        using var clahe = Cv2.CreateCLAHE(clipLimit: CLAHE_CLIP_LIMIT, tileGridSize: new Size(8, 8));
+        
+        var activeBirds = new List<Bird>();
+        var nextBirdId =  1;
+        
         // ----- Open A Terminal Thread -----
         bool running = true;
+        Console.Write(">");
         var terminal = Task.Run(() =>
         {
             bool inputToTerminal = true;
@@ -186,7 +224,11 @@ class Program
                             PrintHelpLine("play", "Resume video stream");
                             PrintHelpLine("pause", "Pause video stream");
                             PrintHelpLine("exit", "Exit program");
-                            PrintHelpLine("skipping", "Enable automatic frame skipping. Use \"Skipping (optional -fs <int frames to skip>) <bool>\"");
+                            PrintHelpLine("skip", "Skip 1 frame (optional <int frames to skip over>");
+                            PrintHelpLine("step", "Take 1 step (optional: <int frames to step through>)");
+                            PrintHelpLine("playback", "Flags for playback: -bl (pause on bird loss) -bg (pause on bird gain) -s (frames to auto skip when 0 birds)");
+                            
+                            PrintHelpLine("request", "Request field data: -ab (request active birds)");
                             break;
                         case "pause":
                             running = false;
@@ -194,26 +236,70 @@ class Program
                         case "play":
                             running = true;
                             break;
+                        case ">":
+                            takeStep++;
+                            Console.WriteLine($"Step frame");
+                            break;
+                        case "step":
+                            try
+                            {
+                                takeStep = Math.Max(0, int.Parse(arg[1]));
+                            }
+                            catch (Exception e)
+                            {
+                                Console.WriteLine("Invalid command format");
+                            }
+                            break;
+                        case "skip":
+                            try
+                            {
+                                skipFrame = Math.Max(0, int.Parse(arg[1]));
+                            }
+                            catch (Exception e)
+                            {
+                                Console.WriteLine("Invalid command format");
+                            }
+                            break;
+                        case "p":
+                            running = !running;
+                            break;
                         case ("exit"):
                             inputToTerminal = false;
                             break;
-                        case ("skipping"):
-                            var flagSkipCount = 0;
-                            if (arg[1] == "-fs")
+                        case ("request"):
+                            switch (arg[1])
                             {
-                                flagSkipCount += 2;
-                                try
-                                {
-                                    emptyFrameSkip = int.Parse(arg[2]);
-                                }
-                                catch (Exception e)
-                                {
-                                    Console.WriteLine("Invalid command format");
-                                }
+                                case ("-ab"):
+                                    foreach (var bird in activeBirds)
+                                    {
+                                        Console.WriteLine($"{bird.Id}# {bird.BirdName} {bird.Confidence} {bird.MissedFrames}");
+                                    }
+                                    break;
                             }
-                            if (arg[1 + flagSkipCount] == "1" || arg[1 + flagSkipCount] == "true") enableFrameSkipping = true;
-                            else if (arg[1 + flagSkipCount] == "0" || arg[1] == "false") enableFrameSkipping = false;
-                            Console.WriteLine($"Skipping={enableFrameSkipping} Frame Jump={emptyFrameSkip}");
+                            break;
+                        case ("playback"):
+                            switch (arg[1])
+                            {
+                                case ("-bl"):
+                                    pauseOnBirdLoss = validTfInputs(arg[2]);
+                                    Console.WriteLine($"Pause on bird loss={pauseOnBirdLoss}");
+                                    break;
+                                case ("-bg"):
+                                    pauseOnBirdGain = validTfInputs(arg[2]);
+                                    Console.WriteLine($"Pause on bird gain={pauseOnBirdGain}");
+                                    break;
+                                case ("-s"):
+                                    try
+                                    {
+                                        emptyFrameSkip = int.Parse(arg[2]);
+                                    }
+                                    catch (Exception e)
+                                    {
+                                        Console.WriteLine("Invalid command format");
+                                    }
+                                    break;
+                                
+                            }
                             break;
                         default:
                             break;
@@ -223,43 +309,29 @@ class Program
             }
         });
         
-        
-        // ----- Instantiate Video Pipeline Fields -----
-        
-        using var capture = isPhoto ? null : new VideoCapture(providedPath);
-        
-        using var currentFrame = isPhoto ? Cv2.ImRead(providedPath, ImreadModes.Color) : new Mat();
-
-        if (isPhoto && currentFrame.Empty())
-        {
-            Console.WriteLine("Failed to load image.");
-            return;
-        }
-        
-        capture?.Read(currentFrame);
-        Cv2.NamedWindow("Current Frame Viewport", WindowFlags.KeepRatio);
-        
-        using var yolo = new Yolo(new YoloOptions
-        {
-            ExecutionProvider = new CoreMLExecutionProvider(model: YoloModelPath, adaptive: true)
-        });
-
-        using var clahe = Cv2.CreateCLAHE(clipLimit: CLAHE_CLIP_LIMIT, tileGridSize: new Size(8, 8));
-        
-        var shapeToBird = new List<Bird>();
-        
         // ----- Video Pipeline -----
         Console.WriteLine("Opened: " + capture?.IsOpened());
         while (capture?.IsOpened() ?? false || isPhoto)
         {
-            if (!running)
+            // ----- Handle Run State -----
+            if (!running && takeStep == 0 && skipFrame == 0)
             {
                 Thread.Sleep(50);
                 continue;
             }
+            if (takeStep > 0) --takeStep;
+            if (skipFrame > 1)
+            {
+                activeBirds.Clear();
+                if (!capture?.Grab() ?? false) break;
+                --skipFrame;
+                continue;
+            }else if (skipFrame == 1) --skipFrame;
+            
             if ((!(capture?.Read(currentFrame) ?? false) && !isPhoto) || currentFrame.Empty()) break;
                 
             using var displayFrame = currentFrame.Clone();
+            
             // ----- Identify Shape -----
             using var bgraMat = new Mat();
             Cv2.CvtColor(currentFrame, bgraMat, ColorConversionCodes.BGR2BGRA); //convert to containing alpha channel
@@ -269,9 +341,10 @@ class Program
             
             //create list of bird shapes
             var detections = yolo.RunObjectDetection(skImage, confidence: BIRD_CONFIDENCE_THRESHOLD, BIRD_IOU_THRESHOLD);
-            var birds = detections.Where(x => x.Label.Name == "bird").ToList();
+            var birdDetections = detections.Where(x => x.Label.Name == "bird").ToList();
 
-            if (enableFrameSkipping && birds.Count == 0)
+            //auto frame skipping, if enabled.
+            if (emptyFrameSkip > 0 && birdDetections.Count == 0 && activeBirds.Count == 0)
             {
                 for (var i = 0; i < emptyFrameSkip; i++)
                 {
@@ -279,11 +352,95 @@ class Program
                 }
             }
             
+            // ----- Track Bird Shapes Across Frames -----
+            var matchedPairs = new List<(Bird Track, ObjectDetection Detection)>(); //last frame birds matched to current frame birds
+            var usedTracks = new HashSet<int>();
+            var usedDetections = new HashSet<int>();
+            
+            // -- IoU matching --
+            var iouCandidates = new List<(int TrackIdx, int DetIdx, float IoU)>();
+            for (var t = 0; t < activeBirds.Count; t++)
+            { //for each of last frame's birds: attempt to connect this frame's detections to last frame's birds
+                for (var d = 0; d < birdDetections.Count; d++)
+                {
+                    var iou = CalculateIoU(activeBirds[t].Bounds, birdDetections[d].BoundingBox); //overlap between 
+                    if (iou >= IOU_MATCH_THRESHOLD)
+                        iouCandidates.Add((t, d, iou)); //if the intersection exceeded the threshold, match the pair
+                }
+            }
+            
+            //update fields
+            foreach (var c in iouCandidates.OrderByDescending(x => x.IoU))
+            {
+                if (usedTracks.Contains(c.TrackIdx) || usedDetections.Contains(c.DetIdx)) continue;
+                usedTracks.Add(c.TrackIdx);
+                usedDetections.Add(c.DetIdx);
+                matchedPairs.Add((activeBirds[c.TrackIdx],  birdDetections[c.DetIdx]));
+            }
+            
+            // -- Distance backup check between shapes --
+            var disCandidates = new List<(int TrackIdx, int DetIdx, float Dist)>();
+            for (var t = 0; t < activeBirds.Count; t++)
+            {
+                if (usedTracks.Contains(t)) continue;
+                for (var d = 0; d < birdDetections.Count; d++)
+                {
+                    if (usedDetections.Contains(d)) continue;
+                    var dist = CalculateCenterDistance(activeBirds[t].Bounds, birdDetections[d].BoundingBox);
+                    if (dist <= MAX_CENTER_DISTANCE)
+                        disCandidates.Add((t, d, dist));
+                }
+            }
+            
+            //update fields
+            foreach (var c in disCandidates.OrderBy(x => x.Dist))
+            {
+                if (usedTracks.Contains(c.TrackIdx) || usedDetections.Contains(c.DetIdx)) continue;
+                usedTracks.Add(c.TrackIdx);
+                usedDetections.Add(c.DetIdx);
+                matchedPairs.Add((activeBirds[c.TrackIdx], birdDetections[c.DetIdx]));
+            }
+            
+            // ----- Manage Active Birds -----
+            
+            // -- Handle tracked birds --
+            foreach (var (track, detection) in matchedPairs)
+            {
+                track.Bounds = detection.BoundingBox;
+                track.MissedFrames = 0;
+            }
+
+            // -- Handle missed bird frames --
+            for (var t = activeBirds.Count - 1; t >= 0; t--)
+            {
+                if (usedTracks.Contains(t)) continue;
+                
+                activeBirds[t].MissedFrame();
+                if (activeBirds[t].MissedFrames > MAX_MISSED_FRAMES)
+                {
+                    Console.WriteLine($"\nBird #{activeBirds[t].Id} ({activeBirds[t].BirdName}) left feeder.");
+                    running = !pauseOnBirdLoss && running;
+                    activeBirds.RemoveAt(t);
+                }
+            }
+
+            // -- Track new birds --
+            for (var d = 0; d < birdDetections.Count; d++)
+            {
+                if (usedDetections.Contains(d)) continue;
+
+                var newBird = new Bird(nextBirdId++, "Unknown", 0f, DateTime.Now, birdDetections[d].BoundingBox);
+                activeBirds.Add(newBird);
+                matchedPairs.Add((newBird, birdDetections[d]));
+                Console.WriteLine($"\nUnidentified Bird #{newBird.Id} landed at feeder.");
+                running = !pauseOnBirdGain && running;
+            }
+            
             // ----- Identify Bird Shapes -----
-            foreach (var bird in birds)
+            foreach (var (trackedBird, birdShape) in matchedPairs)
             {
                 // ----- Create Boxes Around Shapes -----
-                var box = bird.BoundingBox;
+                var box = birdShape.BoundingBox;
 
                 var side = (int)(Math.Max(box.Width, box.Height) * SHAPE_BOX_PADDING);
                 var centerX = box.Left + box.Width / 2;
@@ -349,7 +506,7 @@ class Program
                 };
 
                 using var results = session.Run(inputs);
-                float[] logits = results.First().AsEnumerable<float>().ToArray();
+                float[] logits = [.. results.First().AsEnumerable<float>()];
 
                 // ----- Interpret Results -----
                 var maxLogit = logits.Max();
@@ -379,9 +536,13 @@ class Program
                     }
                 }
                 
+                //TODO update confidence and alternative bird options
+                
                 // ----- Markup Frame -----
                 var top = birdAndConfidence[0];
-                string text = $"{top.Item1} {top.Item2:P1}";
+                trackedBird.BirdName = top.Item1;
+                trackedBird.Confidence = top.Item2;
+                var text = $"#{trackedBird.Id} {trackedBird.BirdName} {trackedBird.Confidence:P1}";
                 
                 var drawRect = new Rect(box.Left, box.Top, box.Width, box.Height);
                 Cv2.Rectangle(displayFrame, drawRect, ScalarColorFromPercent(top.Item2), 2);
@@ -402,10 +563,6 @@ class Program
             
             // ----- Terminal Options -----
             var waitKey = Cv2.WaitKey(1);
-            if (!running)
-            {
-                if (waitKey == 27) break;
-            }
         }
         
         // ----- Dispose Resources -----
@@ -427,5 +584,28 @@ class Program
         
         var result = new Scalar(0f, 255f * g, 255f * r, 0f);
         return result;
+    }
+
+    /**
+     * Calculates the percentage of overlapping areas between a and b. 0 if no overlap.
+     */
+    private static float CalculateIoU(SKRectI a, SKRectI b)
+    {
+        var intersection = SKRectI.Intersect(a, b);
+        if (intersection.Width <= 0 || intersection.Height <= 0) return 0f;
+        var interArea = (float) (intersection.Width * intersection.Height);
+        var unionArea = (float) ((a.Height * a.Width) + (b.Height * b.Width) - interArea);
+        
+        return unionArea > 0 ? interArea / unionArea : 0f;
+    }
+
+    /**
+     * Calculates distances between centers of a and b.
+     */
+    private static float CalculateCenterDistance(SKRectI a, SKRectI b)
+    {
+        var dx = (float) (a.MidX - b.MidX);
+        var dy = (float) (a.MidY - b.MidY);
+        return MathF.Sqrt(dx * dx + dy * dy);
     }
 }
