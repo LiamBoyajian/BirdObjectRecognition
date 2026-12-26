@@ -142,6 +142,7 @@ class Program
         var pauseOnBirdGain = false;
         var takeStep = 0;
         var skipFrame = 0;
+        var printWhenOverThreshold = false;
         
         var validTfInputs = new Func<string, bool>((s) =>
         {
@@ -226,7 +227,7 @@ class Program
                             PrintHelpLine("exit", "Exit program");
                             PrintHelpLine("skip", "Skip 1 frame (optional <int frames to skip over>");
                             PrintHelpLine("step", "Take 1 step (optional: <int frames to step through>)");
-                            PrintHelpLine("playback", "Flags for playback: -bl (pause on bird loss) -bg (pause on bird gain) -s (frames to auto skip when 0 birds)");
+                            PrintHelpLine("playback", "Flags for playback: -bl (pause on bird loss) -bg (pause on bird gain) -s (frames to auto skip when 0 birds) -pt (print bird when over confidence threshold) ");
                             
                             PrintHelpLine("request", "Request field data: -ab (request active birds)");
                             break;
@@ -298,7 +299,9 @@ class Program
                                         Console.WriteLine("Invalid command format");
                                     }
                                     break;
-                                
+                                case ("-pt"):
+                                    printWhenOverThreshold = validTfInputs(arg[2]);
+                                    break;
                             }
                             break;
                         default:
@@ -429,7 +432,7 @@ class Program
             {
                 if (usedDetections.Contains(d)) continue;
 
-                var newBird = new Bird(nextBirdId++, "Unknown", 0f, DateTime.Now, birdDetections[d].BoundingBox);
+                var newBird = new Bird(nextBirdId++, DateTime.Now, birdDetections[d].BoundingBox);
                 activeBirds.Add(newBird);
                 matchedPairs.Add((newBird, birdDetections[d]));
                 Console.WriteLine($"\nUnidentified Bird #{newBird.Id} landed at feeder.");
@@ -517,35 +520,43 @@ class Program
                     .. logits.Select((val, idx)
                         => (Label: IdLookup[idx], Confidence: (float)Math.Exp(val - maxLogit)))
                 ];
-
+                
                 // get percent confidence
                 var sum = birdAndConfidence.Select(x => x.Item2).Sum();
                 birdAndConfidence = [.. birdAndConfidence.Select(x => (x.Item1, x.Item2 / sum))];
-
+    
                 // sort results
                 birdAndConfidence = [.. birdAndConfidence.OrderByDescending(x => x.Item2)];
                 birdAndConfidence = [.. birdAndConfidence.Take(3)];
-
-                // print results
+                
+                // bird guess confidence over threshold
                 if (birdAndConfidence.First().Item2 >= SPECIES_CONFIDENCE_THRESHOLD)
                 {
-                    Console.Write("\nFrame: ");
-                    foreach (var item in birdAndConfidence)
+                    var top = birdAndConfidence[0];
+                    //trackedBird.BirdName = top.Item1;
+                    //trackedBird.Confidence = top.Item2;
+                    
+                    
+                    
+                    // -- display --
+                    if (printWhenOverThreshold)
                     {
-                        Console.Write($"{item.Item1} {(item.Item2  < .01f ? "<1%" : $"{item.Item2:P1}")} ");
+                        Console.Write("\nFrame: ");
+                        foreach (var item in birdAndConfidence)
+                        {
+                            Console.Write($"{item.Item1} {(item.Item2 < .01f ? "<1%" : $"{item.Item2:P1}")} ");
+                        }
                     }
                 }
                 
                 //TODO update confidence and alternative bird options
                 
                 // ----- Markup Frame -----
-                var top = birdAndConfidence[0];
-                trackedBird.BirdName = top.Item1;
-                trackedBird.Confidence = top.Item2;
+                
                 var text = $"#{trackedBird.Id} {trackedBird.BirdName} {trackedBird.Confidence:P1}";
                 
                 var drawRect = new Rect(box.Left, box.Top, box.Width, box.Height);
-                Cv2.Rectangle(displayFrame, drawRect, ScalarColorFromPercent(top.Item2), 2);
+                Cv2.Rectangle(displayFrame, drawRect, ScalarColorFromPercent(trackedBird.Confidence), 2);
                 Cv2.PutText(
                     displayFrame,
                     text,
